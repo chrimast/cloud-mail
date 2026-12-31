@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: upstream-sync-${{ github.repository }}
@@ -25,6 +26,7 @@ jobs:
           fetch-depth: 0
 
       - name: Sync upstream and publish
+        id: publish
         env:
           UPSTREAM_REPO: maillab/cloud-mail
           UPSTREAM_BRANCH: main
@@ -36,38 +38,62 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" 2>/dev/null || true
           git fetch --no-tags upstream "${UPSTREAM_BRANCH}"
+
           fork_head="$(git rev-parse HEAD)"
           backup_tag="upstream-sync-backup-${GITHUB_RUN_ID}"
           git tag "${backup_tag}" HEAD
           git push origin "${backup_tag}"
+
           set +e
           git merge --no-ff --no-commit -X ours "upstream/${UPSTREAM_BRANCH}"
           merge_status=$?
           set -e
-          if [ "$merge_status" -ne 0 ]; then
+
+          if [ "${merge_status}" -ne 0 ]; then
             echo "Merge conflicts detected; preserving fork files."
             conflict_file=$(mktemp)
-            git diff --name-only --diff-filter=U -z > "$conflict_file"
+            git diff --name-only --diff-filter=U -z > "${conflict_file}"
             git checkout --ours -- . 2>/dev/null || true
             git add -A
             while IFS= read -r -d '' path; do
               if ! git cat-file -e "${fork_head}:${path}" 2>/dev/null; then
-                git rm -f -- "$path" 2>/dev/null || true
+                git rm -f -- "${path}" 2>/dev/null || true
               fi
-            done < "$conflict_file"
-            rm -f "$conflict_file"
+            done < "${conflict_file}"
+            rm -f "${conflict_file}"
             git add -A
           fi
-          while IFS= read -r path; do
-            if git cat-file -e "${fork_head}:${path}" 2>/dev/null; then
-              git checkout "${fork_head}" -- "$path"
-            else
-              git rm -f -- "$path" 2>/dev/null || true
-            fi
-          done < <(git diff --name-only "${fork_head}" -- .github/workflows)
-          git add -A -- .github/workflows
+
+          # 部署 workflow 始终跟随上游
+          if git cat-file -e "upstream/${UPSTREAM_BRANCH}:.github/workflows/deploy-cloudflare.yml" 2>/dev/null; then
+            git checkout "upstream/${UPSTREAM_BRANCH}" -- .github/workflows/deploy-cloudflare.yml
+            git add -- .github/workflows/deploy-cloudflare.yml
+          fi
+
+          # 只保留当前这个同步 workflow 自身的 fork 修改
+          if git cat-file -e "${fork_head}:.github/workflows/upstream-sync-preserve.yml" 2>/dev/null; then
+            git checkout "${fork_head}" -- .github/workflows/upstream-sync-preserve.yml
+            git add -- .github/workflows/upstream-sync-preserve.yml
+          fi
+
+          if git diff --cached --quiet; then
+            echo "No changes to publish."
+            echo "changed=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
           if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
             git commit --no-edit -m "chore: sync upstream ${UPSTREAM_BRANCH} while preserving fork changes"
+          else
+            git commit -m "chore: sync deploy workflow with upstream"
           fi
-          git diff --check
+
+          git diff --cached --check
           git push origin "HEAD:${FORK_BRANCH}"
+          echo "changed=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Trigger Cloudflare deployment
+        if: steps.publish.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run deploy-cloudflare.yml --ref main --repo "${{ github.repository }}"
